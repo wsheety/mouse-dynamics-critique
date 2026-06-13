@@ -1,0 +1,14 @@
+# Raw Balabit dataset (242 MB) - fetch with scripts/download_data.sh
+data/raw/
+
+# Large plain-CSV feature caches; the gzipped versions (*.csv.gz) are committed
+data/extracted/*.csv
+
+# Assignment brief (not part of the public submission)
+haifaUEX.pdf
+
+# Python / Jupyter
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.DS_Store
