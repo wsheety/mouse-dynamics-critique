@@ -91,61 +91,71 @@ def _clean_points(pts):
     return t[keep], x[keep], y[keep]
 
 
+def _parse_raw_arrays(frame: pd.DataFrame):
+    """Extract parallel numeric arrays (t, x, y, state) from a raw session frame."""
+    return (
+        frame["state"].astype(str).values,
+        pd.to_numeric(frame["client timestamp"], errors="coerce").values,
+        pd.to_numeric(frame["x"], errors="coerce").values,
+        pd.to_numeric(frame["y"], errors="coerce").values,
+    )
+
+
+def _handle_released(st, t_i, x_i, y_i, buf, saw_drag, press_idx, actions):
+    """Flush the current buffer on a mouse-release event.
+
+    A drag (saw_drag=True) with a distinct approach run (press_idx > 0) emits
+    two actions: the MM approach and the DD drag. Otherwise a single PC or DD
+    action is emitted from the full buffer.
+    """
+    buf.append((t_i, x_i, y_i))
+    if saw_drag and press_idx not in (None, 0):
+        if len(buf[:press_idx]) >= MIN_ACTION_POINTS:
+            actions.append((ACTION_TYPE_CODE["MM"],
+                            np.asarray(buf[:press_idx], dtype=float)))
+        if len(buf[press_idx:]) >= MIN_ACTION_POINTS:
+            actions.append((ACTION_TYPE_CODE["DD"],
+                            np.asarray(buf[press_idx:], dtype=float)))
+        return [], False, None
+    action_type = ACTION_TYPE_CODE["DD"] if saw_drag else ACTION_TYPE_CODE["PC"]
+    if len(buf) >= MIN_ACTION_POINTS:
+        actions.append((action_type, np.asarray(buf, dtype=float)))
+    return [], False, None
+
+
 def _segment_session(frame: pd.DataFrame):
     """Split one raw session into (action_type, points) tuples.
 
-    Mirrors the paper's two-step segmentation: segments end at mouse-release
-    events; a release with no drag in between yields a PC action that
-    includes the leading movement, while a drag yields a DD action that
-    STARTS at the initiating press (Sec. 3.2: "DD ... always starts with a
-    left mouse button pressed event"), with the approach movement split off
-    as a separate MM action. Mouse-move runs are additionally split into MM
-    actions on pauses longer than MAX_MOVE_GAP, and scroll events (state
-    Down/Up) are excluded, as in the paper.
+    Scroll events (state Down/Up) are excluded. MM runs are split on pauses
+    longer than MAX_MOVE_GAP. Releases resolve the current buffer as PC, DD,
+    or MM+DD per Sec. 3.2 of the paper.
     """
-    states = frame["state"].astype(str).values
-    t = pd.to_numeric(frame["client timestamp"], errors="coerce").values
-    x = pd.to_numeric(frame["x"], errors="coerce").values
-    y = pd.to_numeric(frame["y"], errors="coerce").values
-
-    actions, buf = [], []
-    saw_drag = False
-    press_idx = None                                  # index of last press in buf
-
-    def emit(action_type, points):
-        if len(points) >= MIN_ACTION_POINTS:
-            actions.append((action_type, np.asarray(points, dtype=float)))
-
-    def flush(action_type):
-        nonlocal buf, saw_drag, press_idx
-        emit(action_type, buf)
-        buf, saw_drag, press_idx = [], False, None
+    states, t, x, y = _parse_raw_arrays(frame)
+    actions, buf, saw_drag, press_idx = [], [], False, None
 
     for i in range(len(frame)):
         st = states[i]
         if np.isnan(t[i]) or np.isnan(x[i]) or st in ("Down", "Up"):
-            continue                                  # scroll events excluded
+            continue
         if st == "Drag":
             saw_drag = True
             buf.append((t[i], x[i], y[i]))
         elif st == "Move":
-            # Isolate MM actions on a long pause (10 s, per the paper).
             if buf and (t[i] - buf[-1][0]) > MAX_MOVE_GAP and not saw_drag:
-                flush(ACTION_TYPE_CODE["MM"])
+                if len(buf) >= MIN_ACTION_POINTS:
+                    actions.append((ACTION_TYPE_CODE["MM"],
+                                    np.asarray(buf, dtype=float)))
+                buf, saw_drag, press_idx = [], False, None
             buf.append((t[i], x[i], y[i]))
         elif st == "Pressed":
             buf.append((t[i], x[i], y[i]))
             press_idx = len(buf) - 1
         elif st == "Released":
-            buf.append((t[i], x[i], y[i]))
-            if saw_drag and press_idx not in (None, 0):
-                emit(ACTION_TYPE_CODE["MM"], buf[:press_idx])   # approach run
-                emit(ACTION_TYPE_CODE["DD"], buf[press_idx:])   # press..release
-                buf, saw_drag, press_idx = [], False, None
-            else:
-                flush(ACTION_TYPE_CODE["DD"] if saw_drag else ACTION_TYPE_CODE["PC"])
-    if buf:
-        flush(ACTION_TYPE_CODE["MM"])                 # trailing movement
+            buf, saw_drag, press_idx = _handle_released(
+                st, t[i], x[i], y[i], buf, saw_drag, press_idx, actions)
+
+    if len(buf) >= MIN_ACTION_POINTS:
+        actions.append((ACTION_TYPE_CODE["MM"], np.asarray(buf, dtype=float)))
     return actions
 
 
